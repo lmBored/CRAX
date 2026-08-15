@@ -478,6 +478,8 @@ class System(mjx.Model):
   solver_iterations: int = struct.field(pytree_node=False)
   solver_maxls: int = struct.field(pytree_node=False)
   mj_model: mujoco.MjModel = struct.field(pytree_node=False, default=None)
+  # mjxwarp contact capacity is static allocation, chosen for complete batch before vmap
+  warp_naconmax: Optional[int] = struct.field(pytree_node=False, default=None)
 
   def num_links(self) -> int:
     """Returns the number of links in the system."""

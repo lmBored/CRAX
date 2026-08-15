@@ -144,8 +144,14 @@ class AutoResetWrapper(Wrapper):
 
     def where_done(x, y):
       done = state.done
-      if done.shape:
-        done = jp.reshape(done, [x.shape[0]] + [1] * (len(x.shape) - 1))  # type: ignore
+      if not done.shape:
+        return jp.where(done, x, y)
+      # Some MJX-Warp implementation leaves are static-capacity arrays
+      # (e.g. contact buffers) whose leading dimension is naconmax rather
+      # than the environment batch.  They cannot be selected per world.
+      if not x.shape or x.shape[0] != done.shape[0]:
+        return y
+      done = jp.reshape(done, [x.shape[0]] + [1] * (len(x.shape) - 1))  # type: ignore
       return jp.where(done, x, y)
 
     pipeline_state = jax.tree.map(

@@ -76,6 +76,7 @@ def train_ppo_cost(
         num_envs: int = 1,
         episode_length: Optional[int] = None,
         action_repeat: int = 1,
+        wrap_env_fn: Optional[Callable[[Any], Any]] = None,
         learning_rate: float = 1e-4,
         entropy_cost: float = 1e-4,
         discounting: float = 0.97,
@@ -102,22 +103,41 @@ def train_ppo_cost(
     Returns the same outputs as `ppo.train`.
     """
 
-    # Pre-wrap the training environment so vectorization happens after this wrapper.
-    env_for_training = _apply_reward_minus_cost(environment, cost_weight=cost_weight) if wrap_env else environment
-
-    # If an eval_env is provided, wrap it similarly so eval metrics reflect shaped reward
+    # Apply custom wrapping before the cost wrapper so MJX-Warp stays outside
+    # the training batch vmap.
     eval_env = kwargs.pop('eval_env', None)
-    if eval_env is not None and wrap_env:
-        eval_env = _apply_reward_minus_cost(eval_env, cost_weight=cost_weight)
+    effective_wrap_env_fn = None
+    if wrap_env and wrap_env_fn is not None:
+        def wrap_with_cost(env, episode_length, action_repeat,
+                           randomization_fn=None):
+            wrapped = wrap_env_fn(
+                env,
+                episode_length=episode_length,
+                action_repeat=action_repeat,
+                randomization_fn=randomization_fn,
+            )
+            return RewardMinusCostWrapper(wrapped, cost_weight=cost_weight)
 
-    make_policy, params, metrics, eval_env = ppo_train.train(
+        env_for_training = environment
+        effective_wrap_env_fn = wrap_with_cost
+    else:
+        env_for_training = (
+            _apply_reward_minus_cost(environment, cost_weight=cost_weight)
+            if wrap_env else environment
+        )
+        if eval_env is not None and wrap_env:
+            eval_env = _apply_reward_minus_cost(
+                eval_env, cost_weight=cost_weight
+            )
+
+    return ppo_train.train(
         environment=env_for_training,
         num_timesteps=num_timesteps,
         wrap_env=wrap_env,
         num_envs=num_envs,
         episode_length=episode_length,
         action_repeat=action_repeat,
-        # Do not pass wrap_env_fn; we already applied our wrapper above
+        wrap_env_fn=effective_wrap_env_fn,
         learning_rate=learning_rate,
         entropy_cost=entropy_cost,
         discounting=discounting,
@@ -139,5 +159,3 @@ def train_ppo_cost(
         eval_env=eval_env,
         **kwargs,
     )
-
-    return make_policy, params, metrics, eval_env

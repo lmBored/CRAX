@@ -40,6 +40,18 @@ DEFAULT_ENV_KWARGS: Dict[str, Any] = {
 }
 
 
+def _bool_type(value):
+    """Parse a boolean CLI value."""
+    if isinstance(value, bool):
+        return value
+    normalized = value.strip().lower()
+    if normalized in {'1', 'true', 'yes', 'on'}:
+        return True
+    if normalized in {'0', 'false', 'no', 'off'}:
+        return False
+    raise argparse.ArgumentTypeError(f'Expected a boolean, got {value!r}')
+
+
 def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Adds shared/common CLI arguments used across training scripts.
 
@@ -56,7 +68,13 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument(
         "--out_dir", type=str, default="runs/experimental_results", help="Directory for metrics/outputs"
     )
-    parser.add_argument("--store_model", type=bool, default=True, help="Store model checkpoint after training")
+    parser.add_argument("--store_model", type=_bool_type, default=True, help="Store model checkpoint after training")
+    parser.add_argument(
+        "--resume_latest", action="store_true",
+        help="Warm-start from the most recently saved checkpoint under "
+             "--model_dir (last run with a checkpoint). Restored params "
+             "override freshly initialized policy/value/normalizer params.",
+    )
 
     # --- Environment ---
     parser.add_argument("--env_name", type=str, default="safe_goal_point", help="Env name")
@@ -101,13 +119,13 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--gae_lambda", type=float, default=0.95, help="GAE lambda")
     parser.add_argument("--clipping_epsilon", type=float, default=0.3, help="PPO clipping epsilon")
     parser.add_argument(
-        "--normalize_observations", type=bool, default=True, help="Normalize observations (true/false)"
+        "--normalize_observations", type=_bool_type, default=True, help="Normalize observations (true/false)"
     )
 
     # --- Evaluation / Logging cadence ---
     parser.add_argument("--num_evals", type=int, default=5, help="Number of eval passes during training")
     parser.add_argument("--num_eval_envs", type=int, default=128, help="Parallel envs during eval")
-    parser.add_argument("--deterministic_eval", type=bool, default=False, help="Deterministic eval policy")
+    parser.add_argument("--deterministic_eval", type=_bool_type, default=False, help="Deterministic eval policy")
     parser.add_argument(
         "--training_metrics_steps", type=float, default=1e6, help="Env steps between training metrics logs"
     )
@@ -170,13 +188,16 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
     parser.add_argument("--grad_updates_per_step", type=int, default=1, help="SAC-Lag: gradient updates per environment step")
 
     # --- WandB ---
-    parser.add_argument("--use_wandb", type=bool, default=True, help="Enable wandb logging")
+    parser.add_argument("--use_wandb", type=_bool_type, default=True, help="Enable wandb logging")
     parser.add_argument("--wandb_project", type=str, default="crax", help="W&B project")
     parser.add_argument("--wandb_group", type=str, default=None, help="W&B group")
     parser.add_argument("--wandb_tags", type=str, nargs='+', help="JSON list or path of tags")
 
-    # --- Vision (Pixel Observation) ---
-    parser.add_argument("--vision", action="store_true", help="Use egocentric pixel observations (GPU via pixelbrax)")
+    # --- Vision (MJX-Warp pixel observations) ---
+    parser.add_argument(
+        "--vision", action="store_true",
+        help="Use egocentric pixel observations rendered by MJX-Warp",
+    )
     parser.add_argument(
         "--vision_camera", type=str, default="vision",
         help="Name of the MuJoCo camera to render from (must exist in the XML, default: 'vision')",

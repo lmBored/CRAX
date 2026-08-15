@@ -148,6 +148,11 @@ def make_vision_network_factory(alg_name: str, **vision_net_kwargs):
     needs_cost_value = alg_name in safe_algs
 
     def network_factory(obs_size, action_size, **kwargs):
+        if isinstance(obs_size, dict):
+            obs_size = {
+                key: tuple(shape) if isinstance(shape, list) else shape
+                for key, shape in obs_size.items()
+            }
         merged = {**vision_net_kwargs, **kwargs}
         if needs_cost_value and 'cost_value_hidden_layer_sizes' not in merged:
             merged['cost_value_hidden_layer_sizes'] = (256,) * 5

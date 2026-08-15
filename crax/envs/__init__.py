@@ -160,17 +160,20 @@ def get_environment(
     Args:
       env_name: environment name string.
       level: optional difficulty level (1, 2, 3).
-      vision: if True, wraps with GpuPixelObservationWrapper for GPU-rendered
-             egocentric pixel observations via pixelbrax.
-      vision_kwargs: kwargs forwarded to GpuPixelObservationWrapper.
-             Supported keys: height, width, obs_mode, frame_stack,
-             camera_body_index, camera_offset, camera_target_offset,
-             camera_up, hfov, egocentric_rotate, geom_group_filter.
+      vision: if True, load the environment with the MJX-Warp physics
+             implementation. The pixel wrapper is applied by ``create`` or by
+             the trainer after the environment batch is constructed.
+      vision_kwargs: kwargs forwarded to the MJX-Warp pixel wrapper by those
+             callers. The raw environment itself is not wrapped here because
+             its render context must match the final batch size.
       **kwargs: kwargs passed to the Env class constructor.
 
     Returns:
-      env: environment wrapped with UnifiedEnvAdapter (+ GpuPixelObservationWrapper
-           when vision=True).
+      env: environment wrapped with UnifiedEnvAdapter. When ``vision=True``,
+           the environment uses MJX-Warp and remains raw here.
+
+    Vision callers apply the pixel wrapper after the training batch wrapper so
+    the complete batch is rendered in one FFI call.
     """
     if env_name not in _envs:
         raise ValueError(f"Unknown environment: {env_name}. Available: {list(_envs.keys())}")
@@ -178,13 +181,16 @@ def get_environment(
     if level is not None:
         kwargs = apply_difficulty(env_name, kwargs, level)
 
+    if vision:
+        kwargs.setdefault('impl', 'warp')
+        kwargs.setdefault('graph_mode', 'WARP_STAGED')
+        if 'warp_naconmax' not in kwargs:
+            nworld = int((vision_kwargs or {}).get('nworld', 1))
+            kwargs['warp_naconmax'] = max(48, 2 * nworld)
+
     env_cls = _envs[env_name]
     base_env = env_cls(**kwargs)
     env = UnifiedEnvAdapter(base_env, **kwargs)
-
-    if vision:
-        from crax.envs.wrappers.pixel_observation_gpu import GpuPixelObservationWrapper
-        env = GpuPixelObservationWrapper(env, **(vision_kwargs or {}))
 
     return env
 
@@ -226,25 +232,35 @@ def create(
       batch_size: the number of environments to batch together
       level: optional difficulty level (1, 2, 3). If provided, applies difficulty
              overrides for supported environments.
-      vision: if True, wraps with PixelObservationWrapper for pixel observations.
-      vision_kwargs: keyword arguments for PixelObservationWrapper.
+      vision: if True, uses MJX-Warp pixel observations.
+      vision_kwargs: keyword arguments for the MJX-Warp pixel wrapper.
       **kwargs: keyword arguments that get passed to the Env class constructor
 
     Returns:
       env: an environment with training wrappers applied
     """
-    # Get the base environment using get_environment
+    wrapper_kwargs = dict(vision_kwargs or {}) if vision else None
+    if vision:
+        wrapper_kwargs.setdefault('nworld', batch_size or 1)
     env = get_environment(env_name, level=level, vision=vision,
-                          vision_kwargs=vision_kwargs, **kwargs)
+                          vision_kwargs=wrapper_kwargs, **kwargs)
 
-    # Resolve episode length: prefer explicit, else environment default if available
     if episode_length is None:
         episode_length = getattr(env, 'episode_length', None)
     if episode_length is not None:
         env = training.EpisodeWrapper(env, episode_length, action_repeat)
+    if vision and batch_size is None:
+        batch_size = 1
     if batch_size:
         env = training.VmapWrapper(env, batch_size)
     if auto_reset:
         env = training.AutoResetWrapper(env)
+
+    if vision:
+        from crax.envs.wrappers.pixel_observation_warp import (
+            MjwarpPixelObservationWrapper,
+        )
+
+        env = MjwarpPixelObservationWrapper(env, **wrapper_kwargs)
 
     return env

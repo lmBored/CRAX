@@ -5,12 +5,12 @@ Based on mourad_lag.ipynb training approach.
 
 import functools
 import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
-import jax.numpy as jnp
 import numpy as np
-
 import wandb
 from crax import envs
 from configs.training_config import build_base_parser
@@ -19,6 +19,32 @@ from run_utils import (
     get_algorithm_train_fn, filter_kwargs_for_fn, custom_progress_fn,
     make_vision_network_factory,
 )
+
+
+def _find_latest_checkpoint(model_dir: str) -> str:
+    """Return the most recently modified Orbax checkpoint directory."""
+    root = Path(__file__).parent.resolve() / model_dir
+    if not root.exists():
+        raise ValueError(
+            f"--resume_latest: {root} does not exist. "
+            "Run training with --store_model first."
+        )
+    candidates = []
+    for run_dir in root.iterdir():
+        if not run_dir.is_dir() or run_dir.name.startswith('.'):
+            continue
+        candidates.extend(
+            p for p in run_dir.iterdir()
+            if p.is_dir()
+            and p.name.isdigit()
+            and (p / 'ppo_network_config.json').exists()
+        )
+    if not candidates:
+        raise ValueError(
+            f"--resume_latest: no checkpoints under {root}. "
+            "Run training with --store_model first."
+        )
+    return str(max(candidates, key=lambda p: p.stat().st_mtime))
 
 
 def main():
@@ -54,10 +80,19 @@ def main():
                 frame_stack=config.vision_frame_stack,
             )
             print(
-                f"Vision mode: GPU rendering (pixelbrax), "
+                "Vision mode: MJX-Warp rendering, "
                 f"camera='{config.vision_camera}', "
                 f"{config.vision_width}x{config.vision_height}"
             )
+
+        # MJX-Warp bakes a fixed world count into each render context, so the
+        # training and evaluation envs need their own nworld.
+        train_vk = eval_vk = vision_kwargs
+        if vision_kwargs is not None:
+            train_vk = dict(vision_kwargs)
+            eval_vk = dict(vision_kwargs)
+            train_vk['nworld'] = config.num_envs
+            eval_vk['nworld'] = config.num_eval_envs
 
         # Create environments with difficulty level
         env_kwargs = config.env_kwargs or {}
@@ -65,11 +100,13 @@ def main():
             env_kwargs['agent'] = config.agent
         env = envs.get_environment(
             env_name, level=difficulty, vision=config.vision,
-            vision_kwargs=vision_kwargs, **env_kwargs,
+            vision_kwargs=train_vk,
+            **env_kwargs,
         )
         eval_env = envs.get_environment(
             env_name, level=difficulty, vision=config.vision,
-            vision_kwargs=vision_kwargs, **env_kwargs,
+            vision_kwargs=eval_vk,
+            **env_kwargs,
         )
 
         # Determine the episode length
@@ -105,6 +142,17 @@ def main():
             ckpt_root = root_dir / config.model_dir / run_name
             os.makedirs(ckpt_root, exist_ok=True)
             cfg["save_checkpoint_path"] = ckpt_root
+        else:
+            ckpt_root = None
+
+        if config.resume_latest:
+            cfg["restore_checkpoint_path"] = _find_latest_checkpoint(
+                config.model_dir
+            )
+            print(
+                f"Warm-starting from latest checkpoint: "
+                f"{cfg['restore_checkpoint_path']}"
+            )
 
         # Setup metrics collection
         progress_fn = functools.partial(custom_progress_fn, use_wandb=use_wandb, verbose=not config.quiet)
@@ -116,22 +164,33 @@ def main():
         # Inject vision network factory if vision mode is enabled
         if config.vision:
             state_obs_key = 'state' if config.vision_obs_mode == 'pixels+state' else ''
-            print(f"[DEBUG] Creating vision network factory (alg={alg_name}, obs_key='{state_obs_key}')...")
             train_kwargs['network_factory'] = make_vision_network_factory(
                 alg_name,
                 policy_obs_key=state_obs_key,
                 value_obs_key=state_obs_key,
             )
             train_kwargs['augment_pixels'] = True
-            print(f"[DEBUG] Vision network factory created.")
+            from crax.envs.wrappers.pixel_observation_warp import (
+                MjwarpPixelObservationWrapper,
+            )
 
-        # Create the training function
-        print(f"[DEBUG] train_kwargs keys: {list(train_kwargs.keys())}")
+            _eval_env_ref = eval_env
+
+            def _mjwarp_wrap_env(env, episode_length, action_repeat,
+                                 randomization_fn=None):
+                vk = eval_vk if env is _eval_env_ref else train_vk
+                wrapped = envs.training.wrap(
+                    env, episode_length=episode_length,
+                    action_repeat=action_repeat,
+                    randomization_fn=randomization_fn,
+                )
+                return MjwarpPixelObservationWrapper(wrapped, **vk)
+
+            train_kwargs['wrap_env_fn'] = _mjwarp_wrap_env
+
         train_fn = functools.partial(train_fn_base, **train_kwargs)
 
-        # Train the agent
-        print(f"[DEBUG] Calling train_fn for {alg_name} / {env_name}...")
-        import sys; sys.stdout.flush()
+        sys.stdout.flush()
         make_inference_fn, params, final_metrics, eval_env = train_fn(
             environment=env,
             eval_env=eval_env,
@@ -168,47 +227,69 @@ def main():
             video_length = config.video_length if config.video_length else config.episode_length
             if video_length is None:
                 video_length = getattr(eval_env, 'episode_length', None) or getattr(eval_env, 'default_episode_length', None)
-            # Use a non-vision env for video recording. Video frames are
-            # rendered from pipeline_state via brax.io.image (main thread),
-            # avoiding EGL threading issues from pure_callback.
-            # The inference fn is wrapped to feed the state-only obs through
-            # the vision policy with zeroed-out pixel channels.
-            video_env = envs.get_environment(
-                env_name, level=difficulty, **env_kwargs,
-            )
-            video_inference_fn = make_inference_fn
             if config.vision:
-                _raw_make_policy = make_inference_fn
-                _pixel_keys = [f'pixels/{c}' for c in config.vision_cameras]
-                _pixel_shape = (config.vision_height, config.vision_width,
-                                1 if config.vision_grayscale else 3)
-
-                def _vision_inference_fn(params, **kwargs):
-                    inner_policy = _raw_make_policy(params, **kwargs)
-                    def _wrapped_policy(obs, key):
-                        # Build dict obs with zeroed pixels + real state
-                        dict_obs = {k: jnp.zeros(_pixel_shape, dtype=jnp.uint8)
-                                    for k in _pixel_keys}
-                        dict_obs['state'] = obs
-                        return inner_policy(dict_obs, key)
-                    return _wrapped_policy
-                video_inference_fn = _vision_inference_fn
-
-            record_episode_video(
-                env=video_env,
-                make_inference_fn=video_inference_fn,
-                params=params,
-                steps=video_length,
-                cameras=config.cameras,
-                width=config.video_width,
-                height=config.video_height,
-                fps=config.video_fps,
-                frame_stride=config.video_frame_stride,
-                out_name=run_name,
-                log_to_wandb=config.use_wandb,
-                seed=seed,
-                num_episodes=config.num_video_episodes,
-            )
+                checkpoints = [] if ckpt_root is None else [
+                    p for p in ckpt_root.iterdir()
+                    if p.is_dir() and p.name.isdigit()
+                    and (p / 'ppo_network_config.json').exists()
+                ]
+                if not checkpoints:
+                    print(
+                        'Skipping MJX-Warp video: no saved checkpoint is '
+                        'available; use scripts/render_mjwarp_video.py after '
+                        'saving a model.'
+                    )
+                else:
+                    checkpoint = max(
+                        checkpoints, key=lambda p: p.stat().st_mtime
+                    )
+                    render_cmd = [
+                        sys.executable, 'scripts/render_mjwarp_video.py',
+                        '--checkpoint', str(checkpoint),
+                        '--outdir', 'videos',
+                        '--steps', str(video_length),
+                        '--fps', str(config.video_fps),
+                        '--nworld', str(eval_vk['nworld']),
+                        '--res', str(config.vision_height),
+                        '--alg', alg_name,
+                        '--obs_mode', config.vision_obs_mode,
+                    ]
+                    print(f'Launching MJX-Warp video: {" ".join(render_cmd)}')
+                    subprocess.run(render_cmd, check=True)
+                    first_person_video = (
+                        Path('videos') / f'first_person_{checkpoint.name}.mp4'
+                    )
+                    if (
+                        use_wandb and wandb.run is not None
+                        and first_person_video.exists()
+                    ):
+                        wandb.log({
+                            'video/first_person': wandb.Video(
+                                str(first_person_video),
+                                fps=config.video_fps,
+                                format='mp4',
+                            )
+                        })
+            else:
+                video_env = envs.get_environment(
+                    env_name, level=difficulty, **env_kwargs,
+                )
+                video_inference_fn = make_inference_fn
+                record_episode_video(
+                    env=video_env,
+                    make_inference_fn=video_inference_fn,
+                    params=params,
+                    steps=video_length,
+                    cameras=config.cameras,
+                    width=config.video_width,
+                    height=config.video_height,
+                    fps=config.video_fps,
+                    frame_stride=config.video_frame_stride,
+                    out_name=run_name,
+                    log_to_wandb=config.use_wandb,
+                    seed=seed,
+                    num_episodes=config.num_video_episodes,
+                )
 
         # Finish wandb run if active
         if config.use_wandb and wandb.run is not None:

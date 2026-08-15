@@ -321,8 +321,36 @@ def validate_model(mj: mujoco.MjModel) -> None:
                 )
 
 
-def load_model(mj: mujoco.MjModel) -> System:
-    """Creates a brax system from a MuJoCo model."""
+def _mjx_put_model(mj, *, impl, graph_mode):
+    """Loads the requested MJX implementation without changing the default."""
+    if impl in (None, 'jax'):
+        return mjx.put_model(mj)
+    from mujoco import mjx as _real_mjx
+    if isinstance(graph_mode, str):
+        from warp.jax_experimental.ffi import GraphMode
+        graph_mode = GraphMode[graph_mode]
+    return _real_mjx.put_model(mj, impl=impl, graph_mode=graph_mode)
+
+
+def load_model(
+        mj: mujoco.MjModel,
+        *,
+        impl: Optional[str] = None,
+        graph_mode=None,
+        warp_naconmax: Optional[int] = None,
+) -> System:
+    """Creates a brax system from a MuJoCo model.
+
+    Args:
+        mj: the MuJoCo model.
+        impl: optional MJX implementation. The default and 'jax' keep CRAX's
+            original JAX path; 'warp' loads the model used by the renderer.
+        graph_mode: optional warp CUDA-graph capture mode (warp GraphMode).
+        warp_naconmax: optional total contact capacity for an MJX-Warp batch.
+
+    Returns:
+        a brax System.
+    """
     custom = _get_custom(mj)
 
     # create links
@@ -452,7 +480,9 @@ def load_model(mj: mujoco.MjModel) -> System:
         link.transform.pos[free_idx] = np.zeros(3)
         link.transform.rot[free_idx] = np.array([1.0, 0.0, 0.0, 0.0])
 
-    mjx_model = mjx.put_model(mj)
+    mjx_model = _mjx_put_model(
+        mj, impl=impl, graph_mode=graph_mode
+    )
 
     sys = System(  # pytype: disable=wrong-arg-types  # jax-ndarray
         gravity=mj.opt.gravity,
@@ -479,10 +509,22 @@ def load_model(mj: mujoco.MjModel) -> System:
         solver_iterations=mj.opt.iterations,
         solver_maxls=int(custom['solver_maxls']),
         mj_model=mj,
+        warp_naconmax=warp_naconmax,
         **mjx_model.__dict__,
     )
 
-    sys = jax.tree.map(jp.array, sys)
+    if impl in (None, 'jax'):
+        # Keep the original conversion for the default JAX pipeline.  Warp
+        # models carry non-array implementation payloads, so only that path
+        # needs the selective conversion below.
+        sys = jax.tree.map(jp.array, sys)
+    else:
+        def _to_jax_array(x):
+            if isinstance(x, (jax.Array, np.ndarray, np.generic)):
+                return jp.array(x)
+            return x
+
+        sys = jax.tree.map(_to_jax_array, sys)
 
     warnings.warn(
         'Brax System, piplines and environments are not actively being'
@@ -503,7 +545,9 @@ def fuse_bodies(xml: str):
     return ElementTree.tostring(xml, encoding='unicode')
 
 
-def loads(xml: str, asset_path: Union[str, epath.Path, None] = None) -> System:
+def loads(xml: str, asset_path: Union[str, epath.Path, None] = None,
+          *, impl: Optional[str] = None, graph_mode=None,
+          warp_naconmax: Optional[int] = None) -> System:
     """Loads a brax system from a MuJoCo mjcf xml string."""
     elem = ElementTree.fromstring(xml)
     _fuse_bodies(elem)
@@ -515,7 +559,8 @@ def loads(xml: str, asset_path: Union[str, epath.Path, None] = None) -> System:
     xml = ElementTree.tostring(elem, encoding='unicode')
     mj = mujoco.MjModel.from_xml_string(xml, assets=assets)
 
-    return load_model(mj)
+    return load_model(mj, impl=impl, graph_mode=graph_mode,
+                      warp_naconmax=warp_naconmax)
 
 
 def load_mjmodel(path: Union[str, epath.Path]) -> mujoco.MjModel:
@@ -529,7 +574,9 @@ def load_mjmodel(path: Union[str, epath.Path]) -> mujoco.MjModel:
     return mj
 
 
-def load(path: Union[str, epath.Path]):
+def load(path: Union[str, epath.Path], *, impl: Optional[str] = None,
+         graph_mode=None, warp_naconmax: Optional[int] = None):
     """Loads a brax system from a MuJoCo mjcf file path."""
     mj = load_mjmodel(path)
-    return load_model(mj)
+    return load_model(mj, impl=impl, graph_mode=graph_mode,
+                      warp_naconmax=warp_naconmax)

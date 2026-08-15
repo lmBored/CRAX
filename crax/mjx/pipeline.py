@@ -15,25 +15,102 @@
 """Physics pipeline for fully articulated dynamics and collisiion."""
 # pylint:disable=g-multiple-import
 # pylint:disable=g-importing-member
+import inspect
 from typing import Optional
+import numpy as np
+
 from crax.base import Contact, Motion, System, Transform
 from crax.mjx.base import State
 import jax
 from jax import numpy as jp
 from mujoco import mjx
 from mujoco.mjx._src.types import Contact as MJXContact
+from mujoco.mjx._src.types import Impl
+
+_ZERO_ARRAYS_CACHE = {}
 
 
-def _reformat_contact(sys: System, contact: MJXContact) -> Contact:
-  """Reformats the mjx.Contact into a brax.base.Contact."""
-  if contact is None:
-    return
+def _get_zero_array(shape, dtype):
+  key = (tuple(shape), np.dtype(dtype))
+  if key not in _ZERO_ARRAYS_CACHE:
+    _ZERO_ARRAYS_CACHE[key] = np.zeros(shape, dtype)
+  return _ZERO_ARRAYS_CACHE[key]
+
+
+def _reformat_contact_warp(data) -> MJXContact:
+  """Rebuild the structured contact pytree from DataWarp's flat fields."""
+  impl = data._impl
+  geom = impl.contact__geom
+  naconmax = int(impl.naconmax)
+  dim_shape = (naconmax,)
+  efc_shape = (naconmax, 4)
+  return MJXContact(
+      dist=impl.contact__dist,
+      pos=impl.contact__pos,
+      frame=impl.contact__frame,
+      includemargin=impl.contact__includemargin,
+      friction=impl.contact__friction,
+      solref=impl.contact__solref,
+      solreffriction=impl.contact__solreffriction,
+      solimp=impl.contact__solimp,
+      dim=_get_zero_array(dim_shape, np.int32),
+      geom1=geom[..., 0],
+      geom2=geom[..., 1],
+      geom=geom,
+      efc_address=_get_zero_array(efc_shape, np.int32),
+  )
+
+
+def make_data_for(sys: System):
+  """Create mjx.Data using the implementation stored on the System.
+  """
+  if 'impl' in inspect.signature(mjx.make_data).parameters:
+    model_impl = getattr(sys, 'impl', None)
+    if str(model_impl).endswith('.WARP'):
+      if sys.mj_model is None:
+        raise ValueError(
+            'Warp System needs sys.mj_model (raw mujoco.MjModel) for '
+            'mjx.make_data(impl="warp"); load via crax.io.mjcf with '
+            'impl="warp".'
+        )
+      kwargs = {'impl': 'warp'}
+      if sys.warp_naconmax is not None:
+        kwargs['naconmax'] = sys.warp_naconmax
+      return mjx.make_data(sys.mj_model, **kwargs)
+  return mjx.make_data(sys)
+
+
+def _reformat_contact(sys: System, data) -> Contact:
+  """Convert a backend contact object to CRAX's contact pytree."""
+  if _is_warp_data(data, sys):
+    contact = _reformat_contact_warp(data)
+  else:
+    contact = data
 
   elasticity = jp.zeros(contact.pos.shape[0])
   body1 = jp.array(sys.geom_bodyid)[contact.geom1] - 1
   body2 = jp.array(sys.geom_bodyid)[contact.geom2] - 1
   link_idx = (body1, body2)
   return Contact(link_idx=link_idx, elasticity=elasticity, **contact.__dict__)
+
+
+def _is_warp_data(data, sys: Optional[System] = None) -> bool:
+  return (
+      (sys is not None and getattr(sys, 'impl', None) == Impl.WARP)
+      or getattr(data, 'impl', None) == Impl.WARP
+      or type(getattr(data, '_impl', None)).__name__ == 'DataWarp'
+  )
+
+
+def _without_brax_contact(data):
+  """Remove CRAX's contact leaf before a DataWarp step."""
+  return data.replace(contact=None)
+
+
+def _as_pipeline_state(data, q, qd, x, xd, contact):
+  data_args = dict(data.__dict__)
+  data_args.update(q=q, qd=qd, x=x, xd=xd, contact=contact)
+  return State(**data_args)
 
 
 def init(
@@ -58,7 +135,7 @@ def init(
     data: initial physics data
   """
 
-  data = mjx.make_data(sys)
+  data = make_data_for(sys)
   data = data.replace(qpos=q, qvel=qd)
   if act is not None:
     data = data.replace(act=act)
@@ -74,11 +151,12 @@ def init(
   offset = Transform.create(pos=offset)
   xd = offset.vmap().do(cvel)
 
-  brax_contact = _reformat_contact(sys, data.contact)
-  data_args = data.__dict__
-  data_args['contact'] = brax_contact
-
-  return State(q=q, qd=qd, x=x, xd=xd, **data_args)
+  if _is_warp_data(data, sys):
+    brax_contact = _reformat_contact(sys, data)
+  else:
+    mjx_contact = data._impl.contact if hasattr(data, '_impl') else data.contact
+    brax_contact = _reformat_contact(sys, mjx_contact)
+  return _as_pipeline_state(data, q, qd, x, xd, brax_contact)
 
 
 def step(
@@ -100,6 +178,9 @@ def step(
     xd: updated link motion in world frame
   """
   data = state.replace(ctrl=act)
+  is_warp = _is_warp_data(data, sys)
+  if is_warp:
+    data = _without_brax_contact(data)
   data = mjx.step(sys, data)
 
   q, qd = data.qpos, data.qvel
@@ -109,8 +190,12 @@ def step(
   offset = Transform.create(pos=offset)
   xd = offset.vmap().do(cvel)
 
-  if data.ncon > 0:
+  if is_warp:
+    contact = _reformat_contact(sys, data)
+  elif (data._impl.ncon if hasattr(data, '_impl') else data.ncon) > 0:
     mjx_contact = data._impl.contact if hasattr(data, '_impl') else data.contact
-    data = data.replace(contact=_reformat_contact(sys, mjx_contact))
+    contact = _reformat_contact(sys, mjx_contact)
+  else:
+    contact = data._impl.contact if hasattr(data, '_impl') else data.contact
 
-  return data.replace(q=q, qd=qd, x=x, xd=xd)
+  return _as_pipeline_state(data, q, qd, x, xd, contact)

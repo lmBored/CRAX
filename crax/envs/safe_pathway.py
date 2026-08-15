@@ -181,7 +181,11 @@ class SafePathway(PipelineEnv, ABC):
         backend = physics.get("backend", "mjx")
         n_frames = physics.get("n_frames", 4)
 
-        sys = mjcf.load_model(mj_model)
+        sys = mjcf.load_model(
+            mj_model,
+            impl=kwargs.get('impl'), graph_mode=kwargs.get('graph_mode'),
+            warp_naconmax=kwargs.get('warp_naconmax'),
+        )
         super().__init__(sys, backend=backend, n_frames=n_frames)
 
         # Episode length for this task
