@@ -595,6 +595,13 @@ def train(
         # Apply post-step hook if provided (for Lagrange multiplier updates, etc.)
         if post_step_fn is not None:
             new_training_state, extra_metrics = post_step_fn(new_training_state, metrics)
+            if pmap_axis_name is not None and new_training_state.aux_state is not None:
+                new_training_state = new_training_state.replace(
+                    aux_state=jax.tree_util.tree_map(
+                        lambda x: jax.lax.pmean(x, axis_name=pmap_axis_name),
+                        new_training_state.aux_state,
+                    )
+                )
             metrics = {**metrics, **extra_metrics}
 
         if log_training_metrics:
