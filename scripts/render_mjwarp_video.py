@@ -42,6 +42,13 @@ def main():
     ap.add_argument('--obs_mode', default='pixels+state',
                     choices=['pixels', 'pixels+state'],
                     help='must match the checkpoint training obs_mode')
+    ap.add_argument('--level', type=int, choices=[1, 2, 3], default=1,
+                    help='Pathway difficulty level used by the checkpoint')
+    ap.add_argument(
+        '--privileged_critic', action='store_true',
+        help='Use privileged_state for value/cost critics while keeping the '
+             'policy input pixel-only',
+    )
     args = ap.parse_args()
 
     outdir = Path(args.outdir)
@@ -49,7 +56,7 @@ def main():
     name = Path(args.checkpoint).name
 
     env = envs.get_environment(
-        'safe_pathway_walker2d', level=1, vision=True,
+        'safe_pathway_walker2d', level=args.level, vision=True,
         vision_kwargs={'nworld': args.nworld},
         warp_naconmax=max(48, 2 * args.nworld),
     )
@@ -70,6 +77,9 @@ def main():
         training.wrap(env, episode_length=1000, action_repeat=1),
         camera='vision', height=args.res, width=args.res,
         obs_mode=args.obs_mode, frame_stack=1, nworld=args.nworld,
+        privileged_obs_key=(
+            'privileged_state' if args.privileged_critic else None
+        ),
     )
     reset_fn = jax.jit(env.reset)
     step_wrapped = jax.jit(env.step)
@@ -79,7 +89,10 @@ def main():
             network_factory=make_vision_network_factory(
                 args.alg,
                 policy_obs_key=('state' if args.obs_mode == 'pixels+state' else ''),
-                value_obs_key=('state' if args.obs_mode == 'pixels+state' else ''),
+                value_obs_key=(
+                    'privileged_state' if args.privileged_critic
+                    else ('state' if args.obs_mode == 'pixels+state' else '')
+                ),
             ),
             deterministic=False,
         )))
