@@ -13,12 +13,117 @@ from pathlib import Path
 
 import wandb
 
+from crax import envs
 from crax.training import curriculum
 from configs.training_config import build_base_parser
 from run_utils import (
     setup_gpu_environment, get_algorithm_train_fn, filter_kwargs_for_fn,
     custom_progress_fn, record_episode_video, make_vision_network_factory,
 )
+
+
+def build_mjwarp_vision_kwargs(
+        camera: str,
+        height: int,
+        width: int,
+        frame_stack: int,
+        privileged_critic: bool,
+        num_envs: int,
+        num_eval_envs: int,
+):
+    """Build render kwargs with independent train/eval world counts."""
+    common = {
+        'camera': camera,
+        'height': height,
+        'width': width,
+        'obs_mode': 'pixels',
+        'frame_stack': frame_stack,
+    }
+    if privileged_critic:
+        common['privileged_obs_key'] = 'privileged_state'
+    train_kwargs = {**common, 'nworld': num_envs}
+    eval_kwargs = {**common, 'nworld': num_eval_envs}
+    return train_kwargs, eval_kwargs
+
+
+def make_mjwarp_curriculum_components(num_envs: int, num_eval_envs: int):
+    """Create an MJX-Warp stage factory and matching train wrapper."""
+    current = {
+        'eval_env': None,
+        'train_vision_kwargs': None,
+        'eval_vision_kwargs': None,
+    }
+
+    def environment_factory(env_name, level, env_creation_kwargs):
+        creation_kwargs = dict(env_creation_kwargs)
+        vision = creation_kwargs.pop('vision', False)
+        base_vision_kwargs = creation_kwargs.pop('vision_kwargs', {}) or {}
+        env_kwargs = creation_kwargs.pop('env_kwargs', {}) or {}
+        if not vision:
+            train_env = envs.get_environment(
+                env_name, level=level, **env_kwargs, **creation_kwargs,
+            )
+            eval_env = envs.get_environment(
+                env_name, level=level, **env_kwargs, **creation_kwargs,
+            )
+            current.update(
+                eval_env=eval_env,
+                train_vision_kwargs=None,
+                eval_vision_kwargs=None,
+            )
+            return train_env, eval_env
+
+        train_vision_kwargs = {
+            **base_vision_kwargs, 'nworld': num_envs,
+        }
+        eval_vision_kwargs = {
+            **base_vision_kwargs, 'nworld': num_eval_envs,
+        }
+        train_env = envs.get_environment(
+            env_name,
+            level=level,
+            vision=True,
+            vision_kwargs=train_vision_kwargs,
+            **env_kwargs,
+            **creation_kwargs,
+        )
+        eval_env = envs.get_environment(
+            env_name,
+            level=level,
+            vision=True,
+            vision_kwargs=eval_vision_kwargs,
+            **env_kwargs,
+            **creation_kwargs,
+        )
+        current.update(
+            eval_env=eval_env,
+            train_vision_kwargs=train_vision_kwargs,
+            eval_vision_kwargs=eval_vision_kwargs,
+        )
+        return train_env, eval_env
+
+    def wrap_env_fn(
+            env, episode_length, action_repeat, randomization_fn=None,
+    ):
+        vision_kwargs = (
+            current['eval_vision_kwargs']
+            if env is current['eval_env']
+            else current['train_vision_kwargs']
+        )
+        wrapped = envs.training.wrap(
+            env,
+            episode_length=episode_length,
+            action_repeat=action_repeat,
+            randomization_fn=randomization_fn,
+        )
+        if vision_kwargs is None:
+            return wrapped
+        from crax.envs.wrappers.pixel_observation_warp import (
+            MjwarpPixelObservationWrapper,
+        )
+        return MjwarpPixelObservationWrapper(wrapped, **vision_kwargs)
+
+    return environment_factory, wrap_env_fn
 
 
 def main():
@@ -85,23 +190,50 @@ def main():
         # Add vision support
         if config.vision:
             vision_kwargs = dict(
-                cameras=config.vision_cameras,
+                camera=config.vision_camera,
                 height=config.vision_height,
                 width=config.vision_width,
                 obs_mode=config.vision_obs_mode,
                 frame_stack=config.vision_frame_stack,
-                grayscale=config.vision_grayscale,
-                num_render_workers=config.vision_render_workers,
             )
+            if config.vision_privileged_critic:
+                if env_name != 'safe_pathway_walker2d':
+                    raise ValueError(
+                        '--vision_privileged_critic currently requires '
+                        '--env_name safe_pathway_walker2d'
+                    )
+                if config.vision_obs_mode != 'pixels':
+                    raise ValueError(
+                        '--vision_privileged_critic requires '
+                        '--vision_obs_mode pixels'
+                    )
+                vision_kwargs['privileged_obs_key'] = 'privileged_state'
             train_kwargs['vision'] = True
             train_kwargs['vision_kwargs'] = vision_kwargs
-            state_obs_key = 'state' if config.vision_obs_mode == 'pixels+state' else ''
+            if config.vision_privileged_critic:
+                policy_obs_key = ''
+                value_obs_key = 'privileged_state'
+            else:
+                state_obs_key = 'state' if config.vision_obs_mode == 'pixels+state' else ''
+                policy_obs_key = state_obs_key
+                value_obs_key = state_obs_key
             train_kwargs['network_factory'] = make_vision_network_factory(
                 alg_name,
-                policy_obs_key=state_obs_key,
-                value_obs_key=state_obs_key,
+                policy_obs_key=policy_obs_key,
+                value_obs_key=value_obs_key,
             )
             train_kwargs['augment_pixels'] = True
+
+        # Environment-only kwargs are consumed by the curriculum stage
+        # factory rather than forwarded to the P3O trainer.
+        train_kwargs['env_kwargs'] = config.env_kwargs or {}
+
+        environment_factory = None
+        if config.vision:
+            environment_factory, wrap_env_fn = make_mjwarp_curriculum_components(
+                config.num_envs, config.num_eval_envs,
+            )
+            train_kwargs['wrap_env_fn'] = wrap_env_fn
 
         # Train with curriculum
         policy_fn, final_params, results, eval_env = curriculum.train_curriculum(
@@ -110,6 +242,7 @@ def main():
             train_kwargs=train_kwargs,
             progress_fn=progress_fn,
             seed=seed,
+            environment_factory=environment_factory,
         )
 
         # Print final summary

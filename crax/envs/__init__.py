@@ -100,6 +100,14 @@ _envs = {
 }
 
 
+def recommended_warp_naconmax(nworld: int) -> int:
+    """Return contact capacity with headroom for batched Warp worlds."""
+    nworld = int(nworld)
+    if nworld < 1:
+        raise ValueError(f'nworld must be positive, got {nworld}')
+    return max(48, 4 * nworld)
+
+
 class UnifiedEnvAdapter(Wrapper):
     """A wrapper that provides a unified safety-compatible interface.
 
@@ -165,7 +173,9 @@ def get_environment(
              the trainer after the environment batch is constructed.
       vision_kwargs: kwargs forwarded to the MJX-Warp pixel wrapper by those
              callers. The raw environment itself is not wrapped here because
-             its render context must match the final batch size.
+             its render context must match the final batch size. For
+             ``safe_pathway_walker2d``, ``privileged_obs_key`` additionally
+             exposes oracle hazard occupancy to the critic.
       **kwargs: kwargs passed to the Env class constructor.
 
     Returns:
@@ -186,7 +196,7 @@ def get_environment(
         kwargs.setdefault('graph_mode', 'WARP_STAGED')
         if 'warp_naconmax' not in kwargs:
             nworld = int((vision_kwargs or {}).get('nworld', 1))
-            kwargs['warp_naconmax'] = max(48, 2 * nworld)
+            kwargs['warp_naconmax'] = recommended_warp_naconmax(nworld)
 
     env_cls = _envs[env_name]
     base_env = env_cls(**kwargs)

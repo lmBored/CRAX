@@ -79,6 +79,18 @@ def main():
                 obs_mode=config.vision_obs_mode,
                 frame_stack=config.vision_frame_stack,
             )
+            if config.vision_privileged_critic:
+                if env_name != 'safe_pathway_walker2d':
+                    raise ValueError(
+                        '--vision_privileged_critic currently requires '
+                        '--env_name safe_pathway_walker2d'
+                    )
+                if config.vision_obs_mode != 'pixels':
+                    raise ValueError(
+                        '--vision_privileged_critic requires '
+                        '--vision_obs_mode pixels'
+                    )
+                vision_kwargs['privileged_obs_key'] = 'privileged_state'
             print(
                 "Vision mode: MJX-Warp rendering, "
                 f"camera='{config.vision_camera}', "
@@ -163,11 +175,17 @@ def main():
 
         # Inject vision network factory if vision mode is enabled
         if config.vision:
-            state_obs_key = 'state' if config.vision_obs_mode == 'pixels+state' else ''
+            if config.vision_privileged_critic:
+                policy_obs_key = ''
+                value_obs_key = 'privileged_state'
+            else:
+                state_obs_key = 'state' if config.vision_obs_mode == 'pixels+state' else ''
+                policy_obs_key = state_obs_key
+                value_obs_key = state_obs_key
             train_kwargs['network_factory'] = make_vision_network_factory(
                 alg_name,
-                policy_obs_key=state_obs_key,
-                value_obs_key=state_obs_key,
+                policy_obs_key=policy_obs_key,
+                value_obs_key=value_obs_key,
             )
             train_kwargs['augment_pixels'] = True
             from crax.envs.wrappers.pixel_observation_warp import (

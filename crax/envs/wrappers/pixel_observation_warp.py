@@ -33,6 +33,8 @@ class MjwarpPixelObservationWrapper(Wrapper):
         frame_stack: number of frames to stack channel-wise.
         nworld: fixed world count baked into the render context. Must equal
             the env batch size (e.g. 2048), or rendering will raise.
+        privileged_obs_key: optional key in ``state.info`` to expose as an
+            additional non-pixel observation.
         render_kwargs: overrides for the offscreen render-context kwargs:
             cam_res=(w, h), render_rgb, render_depth, use_textures,
             use_shadows, enable_specular, enabled_geom_groups.  Defaults match
@@ -59,6 +61,7 @@ class MjwarpPixelObservationWrapper(Wrapper):
         frame_stack: int = 1,
         nworld: int = 2048,
         render_kwargs: Optional[Mapping[str, object]] = None,
+        privileged_obs_key: Optional[str] = None,
     ):
         super().__init__(env)
 
@@ -79,6 +82,17 @@ class MjwarpPixelObservationWrapper(Wrapper):
         self._obs_mode = obs_mode
         self._frame_stack = max(1, frame_stack)
         self._channels = 3
+        self._privileged_obs_key = privileged_obs_key
+        self._privileged_state_size = None
+        if privileged_obs_key is not None:
+            self._privileged_state_size = getattr(
+                self.env, 'privileged_state_size', None
+            )
+            if self._privileged_state_size is None:
+                raise ValueError(
+                    f"Environment does not expose a privileged observation "
+                    f"size for key '{privileged_obs_key}'"
+                )
         self._render_kwargs = dict(self.DEFAULT_RENDER_KWARGS)
         if render_kwargs:
             self._render_kwargs.update(render_kwargs)
@@ -140,16 +154,29 @@ class MjwarpPixelObservationWrapper(Wrapper):
         pixels = render_util.get_rgb(ctx_pytree, self._render_cam_id, rgb)
         return (pixels * 255.0).astype(jnp.uint8)
 
-    def _build_obs(self, state_obs, pixels):
+    def _build_obs(self, state_obs, pixels, info):
         if self._obs_mode == 'state':
             return state_obs
+        privileged = None
+        if self._privileged_obs_key is not None:
+            if self._privileged_obs_key not in info:
+                raise KeyError(
+                    f"Environment state.info is missing privileged observation "
+                    f"'{self._privileged_obs_key}'"
+                )
+            privileged = info[self._privileged_obs_key]
         if self._obs_mode == 'pixels':
-            return {self._obs_key: pixels}
+            obs = {self._obs_key: pixels}
+            if privileged is not None:
+                obs[self._privileged_obs_key] = privileged
+            return obs
         obs: Dict[str, jnp.ndarray] = {self._obs_key: pixels}
         if isinstance(state_obs, Mapping):
             obs['state'] = state_obs.get('state', state_obs)
         else:
             obs['state'] = state_obs
+        if privileged is not None:
+            obs[self._privileged_obs_key] = privileged
         return obs
 
     def _init_frame_buffer(self, pixels):
@@ -178,7 +205,9 @@ class MjwarpPixelObservationWrapper(Wrapper):
             pixels_out = stacked
         else:
             pixels_out = pixels
-        return state.replace(obs=self._build_obs(state.obs, pixels_out))
+        return state.replace(
+            obs=self._build_obs(state.obs, pixels_out, state.info)
+        )
 
     def step(self, state: State, action: jax.Array) -> State:
         if self._obs_mode != 'state':
@@ -196,7 +225,9 @@ class MjwarpPixelObservationWrapper(Wrapper):
             pixels_out = stacked
         else:
             pixels_out = pixels
-        return state.replace(obs=self._build_obs(state.obs, pixels_out))
+        return state.replace(
+            obs=self._build_obs(state.obs, pixels_out, state.info)
+        )
 
     @property
     def observation_size(self):
@@ -214,4 +245,8 @@ class MjwarpPixelObservationWrapper(Wrapper):
                 obs_size['state'] = inner_size.get('state', inner_size)
             else:
                 obs_size['state'] = (inner_size,)
+        if self._privileged_obs_key is not None:
+            obs_size[self._privileged_obs_key] = tuple(
+                self._privileged_state_size
+            )
         return obs_size

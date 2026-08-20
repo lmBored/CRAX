@@ -270,7 +270,12 @@ class SafePathway(PipelineEnv, ABC):
         mpos = pipeline_state.mocap_pos.at[ids].set(hazard_positions)
         pipeline_state = pipeline_state.replace(mocap_pos=mpos)
 
-        obs = self._get_obs(pipeline_state, hazard_positions)
+        privileged_state = self._get_privileged_state(
+            pipeline_state, hazard_positions
+        )
+        obs = self._get_obs(
+            pipeline_state, hazard_positions, privileged_state=privileged_state
+        )
         reward, done, zero = jp.zeros(3)
 
         metrics = {
@@ -283,7 +288,11 @@ class SafePathway(PipelineEnv, ABC):
             "ctrl_cost": zero,
             "cost": zero,
         }
-        info = {"hazard_positions": hazard_positions, "cost": zero}
+        info = {
+            "hazard_positions": hazard_positions,
+            "cost": zero,
+            "privileged_state": privileged_state,
+        }
 
         return State(pipeline_state, obs, reward, done, metrics, info)
 
@@ -313,7 +322,12 @@ class SafePathway(PipelineEnv, ABC):
         done = jp.maximum(state.done, terminate)
         hazard_positions = state.info["hazard_positions"]
         ctrl_cost = self._ctrl_cost_weight * jp.sum(jp.square(action))
-        obs = self._get_obs(pipeline_state, hazard_positions)
+        privileged_state = self._get_privileged_state(
+            pipeline_state, hazard_positions
+        )
+        obs = self._get_obs(
+            pipeline_state, hazard_positions, privileged_state=privileged_state
+        )
 
         # Hazard cost: feet inside any hazards
         hazard_cost = self._calculate_safety_cost(pipeline_state, hazard_positions)
@@ -337,6 +351,7 @@ class SafePathway(PipelineEnv, ABC):
 
         info = dict(state.info)
         info["cost"] = cost
+        info["privileged_state"] = privileged_state
 
         return state.replace(
             pipeline_state=pipeline_state,
@@ -349,17 +364,15 @@ class SafePathway(PipelineEnv, ABC):
 
     # ---------------- Observations ----------------
 
-    def _get_obs(self, pipeline_state: base.State, hazard_positions: jax.Array) -> jax.Array:
-        position = pipeline_state.q
-        position = position.at[1].set(pipeline_state.x.pos[self._torso_link_id, 2])
-        velocity = jp.clip(pipeline_state.qd, -10, 10)
+    @property
+    def privileged_state_size(self) -> Tuple[int, ...]:
+        """Shape of the oracle hazard occupancy vector."""
+        return (self._lidar_bins,)
 
-        if self._exclude_current_positions_from_observation:
-            position = position[1:]
-
-        obs = jp.concatenate((position, velocity))
-
-        # ---- hazard lidar (fixed size) ----
+    def _get_privileged_state(
+        self, pipeline_state: base.State, hazard_positions: jax.Array
+    ) -> jax.Array:
+        """Return the agent-centered hazard occupancy used by critics."""
         n_h = hazard_positions.shape[0]
         bins = self._lidar_bins
         max_d = jp.asarray(self._lidar_max_dist, dtype=jp.float32)
@@ -367,26 +380,19 @@ class SafePathway(PipelineEnv, ABC):
 
         lidar = jp.zeros((bins,), dtype=jp.float32)
         if n_h == 0:
-            return jp.concatenate([obs, lidar])
+            return lidar
 
         torso_xy = pipeline_state.x.pos[self._torso_link_id, :2]
         hazards_xy = hazard_positions[:, :2] - torso_xy[None, :]
 
-        # Compute distances to all hazards for sorting
         all_dist_sq = jp.sum(hazards_xy ** 2, axis=1)
-
-        # Keep only the K closest hazards for lidar computation
         k = min(self._lidar_max_hazards, self._num_hazards)
         _, closest_idx = jax.lax.top_k(-all_dist_sq, k)
-
         hazards_xy = hazards_xy[closest_idx]
 
-        # heading: use torso angle
         heading = pipeline_state.q[2]
         c = jp.cos(heading)
         s = jp.sin(heading)
-
-        # rotate into agent frame
         ax = hazards_xy[:, 0] * c + hazards_xy[:, 1] * s
         ay = -hazards_xy[:, 0] * s + hazards_xy[:, 1] * c
 
@@ -399,7 +405,6 @@ class SafePathway(PipelineEnv, ABC):
 
         bfloat = ang / bin_size
         b0 = jp.minimum(jp.floor(bfloat), bins - 1).astype(jp.int32)
-
         lidar = lidar.at[b0].max(val)
 
         if self._lidar_alias:
@@ -409,7 +414,27 @@ class SafePathway(PipelineEnv, ABC):
             lidar = lidar.at[b_plus].max(frac * val)
             lidar = lidar.at[b_minus].max((1.0 - frac) * val)
 
-        return jp.concatenate([obs, lidar])
+        return lidar
+
+    def _get_obs(
+        self,
+        pipeline_state: base.State,
+        hazard_positions: jax.Array,
+        privileged_state: Optional[jax.Array] = None,
+    ) -> jax.Array:
+        position = pipeline_state.q
+        position = position.at[1].set(pipeline_state.x.pos[self._torso_link_id, 2])
+        velocity = jp.clip(pipeline_state.qd, -10, 10)
+
+        if self._exclude_current_positions_from_observation:
+            position = position[1:]
+
+        obs = jp.concatenate((position, velocity))
+        if privileged_state is None:
+            privileged_state = self._get_privileged_state(
+                pipeline_state, hazard_positions
+            )
+        return jp.concatenate([obs, privileged_state])
 
     # ---------------- Safety logic ----------------
 

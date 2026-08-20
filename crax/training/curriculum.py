@@ -70,6 +70,9 @@ def train_curriculum(
         train_kwargs: Dict[str, Any],
         progress_fn: Optional[Callable[[int, Dict[str, Any]], None]] = None,
         seed: int = 0,
+        environment_factory: Optional[
+            Callable[[str, int, Dict[str, Any]], Tuple[envs.Env, envs.Env]]
+        ] = None,
 ):
     """Train sequentially across multiple curriculum stages.
 
@@ -81,6 +84,10 @@ def train_curriculum(
         progress_fn: Optional callback called with (step, metrics) during training.
             The step is the global step across all stages.
         seed: Random seed for the first stage. Incremented for each stage.
+        environment_factory: Optional factory receiving ``(env_name, level,
+            env_creation_kwargs)`` and returning the train and evaluation
+            environments for a stage. This is used when environment setup
+            depends on the stage batch size, such as MJX-Warp rendering.
 
     Returns:
         Tuple of (policy_fn, final_params, list of StageResult for each stage, eval_env).
@@ -103,16 +110,36 @@ def train_curriculum(
             stage_kwargs.update(stage.kwargs_override)
 
         # Create environment from name with difficulty level
-        # Extract env creation kwargs (e.g., backend, vision) that should not be merged into config
+        # Extract env creation kwargs that should not be forwarded to the
+        # algorithm trainer. ``env_kwargs`` contains task constructor
+        # overrides such as the paper-compatible reward scale.
         env_creation_kwargs = {k: v for k, v in stage_kwargs.items()
-                               if k in ['backend', 'vision', 'vision_kwargs']}
+                               if k in [
+                                   'backend', 'vision', 'vision_kwargs',
+                                   'env_kwargs',
+                               ]}
 
         env_name = stage.env_name
         level = stage.level
 
-        # Create the environment with difficulty level
-        env = envs.get_environment(env_name, level=level, **env_creation_kwargs)
-        eval_env = envs.get_environment(env_name, level=level, **env_creation_kwargs)
+        # Create the environment with difficulty level. A custom factory can
+        # build distinct train/eval render contexts for batched backends.
+        if environment_factory is None:
+            task_kwargs = dict(env_creation_kwargs.get('env_kwargs', {}) or {})
+            constructor_kwargs = {
+                key: value for key, value in env_creation_kwargs.items()
+                if key != 'env_kwargs'
+            }
+            env = envs.get_environment(
+                env_name, level=level, **task_kwargs, **constructor_kwargs
+            )
+            eval_env = envs.get_environment(
+                env_name, level=level, **task_kwargs, **constructor_kwargs
+            )
+        else:
+            env, eval_env = environment_factory(
+                env_name, level, env_creation_kwargs
+            )
 
         # Determine the episode length
         episode_length = stage_kwargs.get('episode_length') or getattr(env, 'episode_length', None)
@@ -123,6 +150,12 @@ def train_curriculum(
         stage_kwargs['num_timesteps'] = stage.num_steps
         stage_kwargs['seed'] = seed + stage_idx
         stage_kwargs['episode_length'] = episode_length
+
+        # These options describe how the environments are constructed. They
+        # are consumed above and are not parameters accepted by algorithm
+        # train functions such as P3O.
+        for key in env_creation_kwargs:
+            stage_kwargs.pop(key, None)
 
         # Remove env_name if present (use 'environment' instead)
         stage_kwargs.pop('env_name', None)

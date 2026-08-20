@@ -209,6 +209,11 @@ def add_shared_training_args(parser: argparse.ArgumentParser) -> argparse.Argume
         help="'pixels' (pixels only) or 'pixels+state' (pixels + state vector)",
     )
     parser.add_argument("--vision_frame_stack", type=int, default=1, help="Number of frames to stack channel-wise")
+    parser.add_argument(
+        "--vision_privileged_critic", action="store_true",
+        help="For safe_pathway_walker2d vision runs, expose oracle hazard "
+             "occupancy as 'privileged_state' to value critics only.",
+    )
 
     # --- Video Recording ---
     parser.add_argument("--cameras", type=str, nargs="+", default=["fixedfar", "vision"], help="Camera names/ids")
