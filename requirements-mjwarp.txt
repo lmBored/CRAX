@@ -1,0 +1,68 @@
+# MJX-Warp venv requirements for the first-person pathway-vision campaign.
+#
+# Installs into a SEPARATE venv (.venv-mjwarp) on Snellius. `main`'s
+# requirements.txt pins are untouched. This file only exists on the
+# `mjwarp-vision` branch.
+#
+# The two MuJoCo pins MUST stay synchronized with each other:
+#   mujoco==3.10.0        (CPU MjModel / GL Renderer parity checks)
+#   mujoco-mjx[warp]==3.10.0   (MJX-Warp batch rendering; pulls warp-lang 1.13.0)
+#
+# JAX stays on the 0.6.0 family used by `main` (verified: the warp FFI only
+# changes meaningfully under shard_map/pmap, which we don't use on 1 GPU).
+
+# Core JAX stack (same family as main)
+jax==0.6.0
+jaxlib==0.6.0
+# The `with-cuda` extra is REQUIRED: it pulls the nvidia-*-cu12 runtime libs
+# (libcudart, libcudnn, libcublas, ...) from PyPI. Without it XLA's cuDNN
+# init fails with "Error loading CUDA libraries" even though jax.devices()
+# succeeds (driver-only) and Warp's own bundled CUDA loads fine.
+jax-cuda12-plugin[with-cuda]==0.6.0
+jax-cuda12-pjrt==0.6.0
+
+# Brax core dependencies (same as main)
+absl-py>=2.3.0
+etils>=1.13.0
+flax>=0.10.0
+jaxopt>=0.8.0
+jaxtyping>=0.3.2
+ml_collections>=1.1.0
+numpy>=2.2.0
+optax>=0.2.0
+orbax-checkpoint==0.11.13
+chex>=0.1.89
+
+# MuJoCo + MJX-Warp (IMPORTANT: synchronized pins, see header)
+mujoco==3.10.0
+mujoco-mjx[warp]==3.10.0
+
+# Training and logging
+wandb>=0.19.0
+tensorboardX
+
+# Visualization and plotting
+matplotlib>=3.10.0
+imageio[ffmpeg]>=2.37.0
+Pillow
+seaborn
+
+# Web server (for visualization)
+flask>=3.1.0
+flask-cors>=6.0.0
+jinja2
+
+# Utilities
+scipy
+trimesh
+typing-extensions
+pandas
+
+# Optional: Gym compatibility
+gym>=0.26.0
+gymnasium>=0.28.0
+
+# Development tools (optional)
+pytest
+ipython
+jupyter

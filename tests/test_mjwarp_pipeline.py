@@ -4,7 +4,9 @@ from crax import envs
 from crax.mjx.pipeline import make_data_for
 from crax.envs.wrappers import training
 from crax.envs.wrappers.pixel_observation_warp import MjwarpPixelObservationWrapper
+from crax.training import curriculum
 from crax.training.agents.ppo import ppo_cost
+from train_curriculum import build_mjwarp_vision_kwargs
 import jax
 import jax.numpy as jnp
 
@@ -68,6 +70,12 @@ def test_warp_data_uses_configured_combined_contact_capacity():
     assert data._impl.contact__dist.shape == (16,)
 
 
+def test_default_warp_contact_capacity_covers_eval_batch_headroom():
+    """Default contact storage must exceed the observed 128-world peak."""
+    assert envs.recommended_warp_naconmax(128) == 512
+    assert envs.recommended_warp_naconmax(2048) == 8192
+
+
 def test_warp_pipeline_survives_batched_reset_and_step():
     """CRAX's pipeline state remains valid through the MJX-Warp vmap rule."""
     raw = envs.get_environment(
@@ -88,6 +96,16 @@ def test_warp_pipeline_survives_batched_reset_and_step():
 
     assert next_state.pipeline_state.qpos.shape[0] == 8
     assert jnp.all(jnp.isfinite(next_state.pipeline_state.qpos))
+
+
+def test_safe_pathway_exposes_lidar_without_changing_native_observation():
+    """The critic input is copied from, not removed from, the base state obs."""
+    raw = envs.get_environment('safe_pathway_walker2d', level=1, vision=False)
+    state = raw.reset(jax.random.PRNGKey(9))
+
+    privileged = state.info['privileged_state']
+    assert privileged.shape == raw.privileged_state_size
+    assert jnp.allclose(state.obs[-privileged.shape[-1]:], privileged)
 
 
 def test_jax_pipeline_survives_contact_reformat():
@@ -122,6 +140,7 @@ def test_mjwarp_wrapper_renders_a_batched_first_person_observation():
         width=16,
         obs_mode='pixels+state',
         nworld=8,
+        privileged_obs_key='privileged_state',
     )
     reset = jax.jit(wrapped.reset)
     state = reset(jax.random.split(jax.random.PRNGKey(1), 8))
@@ -130,6 +149,12 @@ def test_mjwarp_wrapper_renders_a_batched_first_person_observation():
     assert pixels.shape == (8, 16, 16, 3)
     assert pixels.dtype == jnp.uint8
     assert jnp.any(pixels != 0)
+    assert state.obs['privileged_state'].shape == (8, 16)
+    assert wrapped.observation_size['privileged_state'] == (16,)
+    next_state = jax.jit(wrapped.step)(
+        state, jnp.zeros((8, raw.action_size), dtype=jnp.float32)
+    )
+    assert next_state.obs['privileged_state'].shape == (8, 16)
 
 
 def test_mjwarp_autoreset_preserves_reset_pipeline_state():
@@ -228,10 +253,16 @@ def test_ppo_cost_forwards_custom_environment_wrapper(monkeypatch):
         num_timesteps=0,
         wrap_env_fn=custom_wrap,
         eval_env=eval_environment,
+        num_evals=5,
+        num_eval_envs=4,
+        deterministic_eval=True,
     )
 
     assert captured['environment'] is environment
     assert captured['wrap_env_fn'] is not None
+    assert captured['num_evals'] == 5
+    assert captured['num_eval_envs'] == 4
+    assert captured['deterministic_eval'] is True
     wrapped = captured['wrap_env_fn'](
         environment, episode_length=100, action_repeat=1,
     )
@@ -249,6 +280,69 @@ def test_training_cli_parses_false_boolean_values():
     ])
     assert config.use_wandb is False
     assert config.store_model is False
+
+
+def test_curriculum_factory_is_used_and_vision_kwargs_stay_out_of_trainer():
+    """Curriculum vision stages must use per-stage render contexts."""
+    factory_calls = []
+    trainer_calls = []
+
+    def environment_factory(env_name, level, env_creation_kwargs):
+        factory_calls.append((env_name, level, env_creation_kwargs))
+        return object(), object()
+
+    def fake_train(
+            environment, eval_env, num_timesteps, seed, progress_fn,
+            pretrained_params=None, num_evals=0, episode_length=None,
+            restore_checkpoint_path=None,
+            **kwargs,
+    ):
+        assert kwargs == {}
+        trainer_calls.append({
+            'environment': environment,
+            'eval_env': eval_env,
+            'num_timesteps': num_timesteps,
+            'seed': seed,
+            'pretrained_params': pretrained_params,
+        })
+        return lambda params: None, f'params-{len(trainer_calls)}', {}, eval_env
+
+    curriculum.train_curriculum(
+        stages=curriculum.create_difficulty_curriculum(
+            'safe_pathway_walker2d', [1, 2], 10,
+        ),
+        train_fn=fake_train,
+        train_kwargs={
+            'vision': True,
+            'vision_kwargs': {'obs_mode': 'pixels'},
+            'num_evals': 0,
+        },
+        environment_factory=environment_factory,
+        seed=7,
+    )
+
+    assert [(name, level) for name, level, _ in factory_calls] == [
+        ('safe_pathway_walker2d', 1),
+        ('safe_pathway_walker2d', 2),
+    ]
+    assert all(call['num_timesteps'] == 10 for call in trainer_calls)
+    assert trainer_calls[0]['pretrained_params'] is None
+    assert trainer_calls[1]['pretrained_params'] == 'params-1'
+    assert all('vision' not in call and 'vision_kwargs' not in call
+               for call in trainer_calls)
+
+
+def test_curriculum_vision_kwargs_use_separate_train_and_eval_world_counts():
+    train_kwargs, eval_kwargs = build_mjwarp_vision_kwargs(
+        camera='vision', height=64, width=64, frame_stack=1,
+        privileged_critic=True, num_envs=2048, num_eval_envs=128,
+    )
+
+    assert train_kwargs['camera'] == 'vision'
+    assert train_kwargs['nworld'] == 2048
+    assert eval_kwargs['nworld'] == 128
+    assert train_kwargs['privileged_obs_key'] == 'privileged_state'
+    assert eval_kwargs['privileged_obs_key'] == 'privileged_state'
 
 
 def test_vision_factory_accepts_json_checkpoint_shapes():
